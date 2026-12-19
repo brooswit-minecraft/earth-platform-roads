@@ -24,6 +24,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
@@ -54,6 +55,16 @@ import org.junit.jupiter.api.io.TempDir;
  * this repo's own Gradle build to vendor or build a second repository's Python package. Missing
  * either prerequisite SKIPS this test via {@link org.junit.jupiter.api.Assumptions} (reported
  * distinctly as skipped, never as a silent pass) rather than fabricating a result.
+ *
+ * <h2>Disposable, local-only fixture data</h2>
+ * Everything the check writes lives in JUnit {@link TempDir}s that are deleted afterwards: both
+ * Roads-side cache roots and a scratch directory that is the proxy's working directory and holds
+ * its SQLite file. The proxy checkout is only put on {@code PYTHONPATH} (with bytecode writing
+ * off), so the run never writes into it. The proxy subprocess gets a minimal environment (only
+ * {@code PATH}, {@code HOME}, locale and the proxy's own variables), so no credential or
+ * HTTP(S) proxy variable inherited from the developer's or CI shell can reach it, and its only
+ * upstream is the in-JVM fake Overpass server on loopback. {@code scripts/run_real_proxy_check.sh}
+ * runs just this test and fails if it was skipped.
  */
 class RoadNetworkRealProxyIntegrationTest {
     private static final String CANNED_UPSTREAM_RESPONSE = """
@@ -83,7 +94,8 @@ class RoadNetworkRealProxyIntegrationTest {
 
     @Test
     void realPythonProxyAndRealRoadsProductionWiringAgreeOnColdThenWarmCounters(
-            @TempDir Path coldCacheRoot, @TempDir Path warmCacheRoot) throws IOException, InterruptedException {
+            @TempDir Path coldCacheRoot, @TempDir Path warmCacheRoot, @TempDir Path proxyScratch)
+            throws IOException, InterruptedException {
         assumeTrue(isPython3OnPath(), "python3 not found on PATH -- skipping real two-process integration test");
         String proxyRepoPath = System.getProperty(
                 "earthplatformroads.testProxyRepoPath",
@@ -91,7 +103,7 @@ class RoadNetworkRealProxyIntegrationTest {
         assumeTrue(proxyRepoPath != null && !proxyRepoPath.isBlank(),
                 "earthplatformroads.testProxyRepoPath / EARTHPLATFORMROADS_TEST_PROXY_REPO_PATH not set"
                         + " -- skipping (this repo cannot itself vendor the overpass-cache-proxy checkout)");
-        Path proxyRepo = Path.of(proxyRepoPath);
+        Path proxyRepo = Path.of(proxyRepoPath).toAbsolutePath().normalize();
         assumeTrue(Files.isDirectory(proxyRepo.resolve("overpass_cache_proxy")),
                 "Configured proxy repo path does not look like an overpass-cache-proxy checkout: " + proxyRepo);
 
@@ -112,15 +124,28 @@ class RoadNetworkRealProxyIntegrationTest {
 
         // --- A real Python overpass-cache-proxy subprocess, pointed at that fake upstream ---
         int proxyPort = findFreeLoopbackPort();
-        Path proxySqlitePath = Files.createTempFile("minecraft566-real-proxy-cache", ".sqlite3");
-        Files.deleteIfExists(proxySqlitePath); // the proxy creates this file itself on first use
+        // Disposable: the proxy creates this file itself on first use, inside a JUnit @TempDir.
+        Path proxySqlitePath = proxyScratch.resolve("proxy-cache.sqlite3");
 
         ProcessBuilder pb = new ProcessBuilder("python3", "-m", "overpass_cache_proxy");
-        pb.directory(proxyRepo.toFile());
-        pb.environment().put("PROXY_BIND_HOST", "127.0.0.1");
-        pb.environment().put("PROXY_BIND_PORT", String.valueOf(proxyPort));
-        pb.environment().put("PROXY_SQLITE_PATH", proxySqlitePath.toString());
-        pb.environment().put("OVERPASS_UPSTREAM_URL", "http://127.0.0.1:" + upstreamPort + "/api/v1/interpreter");
+        // Run from the scratch dir, with the checkout only on PYTHONPATH, so nothing is written
+        // into (or read relative to) the developer's proxy checkout.
+        pb.directory(proxyScratch.toFile());
+        Map<String, String> env = pb.environment();
+        Map<String, String> inherited = Map.copyOf(env);
+        env.clear(); // no inherited credentials or HTTP(S)_PROXY settings reach the proxy
+        for (String keep : List.of("PATH", "HOME", "LANG", "LC_ALL", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP")) {
+            String value = inherited.get(keep);
+            if (value != null) env.put(keep, value);
+        }
+        env.put("PYTHONPATH", proxyRepo.toString());
+        env.put("PYTHONDONTWRITEBYTECODE", "1");
+        env.put("NO_PROXY", "127.0.0.1,localhost");
+        env.put("no_proxy", "127.0.0.1,localhost");
+        env.put("PROXY_BIND_HOST", "127.0.0.1");
+        env.put("PROXY_BIND_PORT", String.valueOf(proxyPort));
+        env.put("PROXY_SQLITE_PATH", proxySqlitePath.toString());
+        env.put("OVERPASS_UPSTREAM_URL", "http://127.0.0.1:" + upstreamPort + "/api/v1/interpreter");
         pb.redirectErrorStream(true);
         proxyProcess = pb.start();
         drainProxyOutputAsync();
